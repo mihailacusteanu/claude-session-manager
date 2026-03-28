@@ -1,0 +1,1056 @@
+#!/usr/bin/env python3
+"""Claude Session Manager - Enhanced session management for Claude Code CLI
+
+Allows naming and organizing Claude Code sessions with pretty names.
+
+Fixes included:
+- Do NOT assume `claude --resume <id>` exists.
+- Detect available flags and gracefully fallback to `--continue` or a fresh `claude` session.
+
+Notes:
+- This tool still *lists* sessions from ~/.claude/history.jsonl.
+- True "reattach" depends on the installed Claude Code CLI supporting resume/continue.
+"""
+
+import argparse
+import curses
+import json
+import os
+import platform
+import subprocess
+import sys
+import textwrap
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+# Configuration
+SESSION_FILE = Path.home() / ".claude_session_aliases.json"
+CLAUDE_HISTORY = Path.home() / ".claude" / "history.jsonl"
+
+
+# -------------------------- Claude CLI capability helpers --------------------------
+
+def _run_claude_help() -> str:
+    try:
+        res = subprocess.run(["claude", "--help"], capture_output=True, text=True)
+        return (res.stdout or "") + "\n" + (res.stderr or "")
+    except FileNotFoundError:
+        return ""
+    except Exception:
+        return ""
+
+
+_CLAUDE_HELP_CACHE: Optional[str] = None
+
+
+def claude_supports_flag(flag: str) -> bool:
+    global _CLAUDE_HELP_CACHE
+    if _CLAUDE_HELP_CACHE is None:
+        _CLAUDE_HELP_CACHE = _run_claude_help()
+    return flag in (_CLAUDE_HELP_CACHE or "")
+
+
+def exec_claude_resume(session_id: str):
+    """Attempt to resume a session.
+
+    Preferred:
+      - `claude --resume <id>`
+    Fallback:
+      - `claude --continue` (continue latest in current project)
+      - `claude` (start a new session)
+    """
+
+    if claude_supports_flag("--resume"):
+        os.execvp("claude", ["claude", "--resume", session_id])
+
+    if claude_supports_flag("--continue"):
+        print("⚠️  Claude CLI does not support --resume; using --continue instead.")
+        os.execvp("claude", ["claude", "--continue"])
+
+    print("⚠️  Claude CLI does not support resume/continue. Starting a new session.")
+    os.execvp("claude", ["claude"])
+
+
+# -------------------------- History reader --------------------------
+
+
+class ClaudeHistoryReader:
+    """Reads Claude Code's native session history"""
+
+    @staticmethod
+    def read_history() -> Dict[str, Dict]:
+        """Read and parse Claude's history.jsonl file."""
+        if not CLAUDE_HISTORY.exists():
+            return {}
+
+        sessions = defaultdict(
+            lambda: {"count": 0, "first_msg": "", "last_msg": "", "timestamp": 0, "project": ""}
+        )
+
+        try:
+            with open(CLAUDE_HISTORY, "r") as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    sid = entry.get("sessionId")
+                    if not sid:
+                        continue
+
+                    sessions[sid]["count"] += 1
+                    sessions[sid]["last_msg"] = entry.get("display", "")
+
+                    entry_ts = entry.get("timestamp", 0) or 0
+                    if entry_ts > sessions[sid]["timestamp"]:
+                        sessions[sid]["timestamp"] = entry_ts
+
+                    sessions[sid]["project"] = entry.get("project", "")
+
+                    if not sessions[sid]["first_msg"]:
+                        sessions[sid]["first_msg"] = entry.get("display", "")
+
+        except Exception as e:
+            print(f"⚠️  Warning: Could not read Claude history: {e}", file=sys.stderr)
+            return {}
+
+        return dict(sessions)
+
+    @staticmethod
+    def get_recent_sessions(limit: int = 20) -> List[Tuple[str, Dict]]:
+        """Get most recent sessions sorted by timestamp"""
+        sessions = ClaudeHistoryReader.read_history()
+        sorted_sessions = sorted(sessions.items(), key=lambda x: x[1]["timestamp"], reverse=True)
+        return sorted_sessions[:limit]
+
+
+# -------------------------- Session alias store --------------------------
+
+
+class SessionManager:
+    def __init__(self):
+        self.sessions = self.load_sessions()
+
+    def load_sessions(self) -> Dict:
+        """Load sessions from JSON file"""
+        if SESSION_FILE.exists():
+            try:
+                with open(SESSION_FILE, "r") as f:
+                    return json.load(f)
+            except json.JSONDecodeError:
+                print("⚠️  Warning: Corrupted session file, creating new one", file=sys.stderr)
+                return {}
+        return {}
+
+    def save_sessions(self):
+        """Save sessions to JSON file"""
+        SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(SESSION_FILE, "w") as f:
+            json.dump(self.sessions, f, indent=2)
+
+    def add_session(self, name: str, session_id: str, description: str = ""):
+        """Add or update a session with a pretty name"""
+        self.sessions[name] = {
+            "session_id": session_id,
+            "description": description,
+            "created": datetime.now().isoformat(),
+            "last_accessed": datetime.now().isoformat(),
+        }
+        self.save_sessions()
+        print(f"✅ Saved session: '{name}' → {session_id}")
+        if description:
+            print(f"   Description: {description}")
+
+    def update_last_accessed(self, name: str):
+        """Update the last accessed timestamp for a session"""
+        if name in self.sessions:
+            self.sessions[name]["last_accessed"] = datetime.now().isoformat()
+            self.save_sessions()
+
+    def remove_session(self, name: str):
+        """Remove a session by name"""
+        if name in self.sessions:
+            del self.sessions[name]
+            self.save_sessions()
+            print(f"✅ Removed session: '{name}'")
+        else:
+            print(f"❌ Session '{name}' not found", file=sys.stderr)
+            sys.exit(1)
+
+    def rename_session(self, old_name: str, new_name: str):
+        """Rename a session"""
+        if old_name not in self.sessions:
+            print(f"❌ Session '{old_name}' not found", file=sys.stderr)
+            sys.exit(1)
+
+        if new_name in self.sessions:
+            print(f"❌ Session '{new_name}' already exists", file=sys.stderr)
+            sys.exit(1)
+
+        self.sessions[new_name] = self.sessions.pop(old_name)
+        self.save_sessions()
+        print(f"✅ Renamed session: '{old_name}' → '{new_name}'")
+
+    def get_session_id(self, name: str) -> Optional[str]:
+        """Get session ID by name"""
+        if name in self.sessions:
+            return self.sessions[name]["session_id"]
+        return None
+
+    def list_sessions(self, format_type: str = "table"):
+        """List all sessions"""
+        if not self.sessions:
+            print("ℹ️  No saved sessions yet. Use 'claude_session add' to create one.")
+            return
+
+        if format_type == "json":
+            print(json.dumps(self.sessions, indent=2))
+            return
+
+        sorted_sessions = sorted(
+            self.sessions.items(),
+            key=lambda x: x[1].get("last_accessed", x[1].get("created", "")),
+            reverse=True,
+        )
+
+        print("\n📋 Saved Claude Sessions:\n")
+
+        if format_type == "simple":
+            for name, data in sorted_sessions:
+                session_id = data["session_id"]
+                desc = data.get("description", "")
+                print(f"{name} | {session_id[:8]}... | {desc}")
+        else:
+            try:
+                term_width = os.get_terminal_size().columns
+            except OSError:
+                term_width = 120
+
+            # Fixed: SESSION ID (40) + LAST ACCESSED (20) + gaps (3)
+            fixed = 40 + 20 + 3
+            remaining = max(term_width - fixed, 30)
+            name_w = max(15, remaining * 2 // 5)
+            desc_w = max(10, remaining - name_w - 1)
+
+            print(f"{'NAME':<{name_w}} {'SESSION ID':<40} {'LAST ACCESSED':<20} {'DESCRIPTION'}")
+            print("─" * term_width)
+
+            for name, data in sorted_sessions:
+                session_id = data["session_id"]
+                last_accessed = data.get("last_accessed", data.get("created", ""))
+
+                try:
+                    dt = datetime.fromisoformat(last_accessed)
+                    time_str = dt.strftime("%Y-%m-%d %H:%M")
+                except Exception:
+                    time_str = "Unknown"
+
+                desc = data.get("description", "")[:desc_w]
+                print(f"{name:<{name_w}} {session_id:<40} {time_str:<20} {desc}")
+
+        print()
+
+    def list_claude_history(self, limit: int = 20):
+        """List sessions from Claude's native history"""
+        recent_sessions = ClaudeHistoryReader.get_recent_sessions(limit)
+
+        if not recent_sessions:
+            print("ℹ️  No Claude sessions found in history.")
+            return
+
+        try:
+            term_width = os.get_terminal_size().columns
+        except OSError:
+            term_width = 140
+
+        # Fixed: # (4) + SESSION ID (40) + TIME (18) + MSGS (6) + gaps (4)
+        fixed = 4 + 40 + 18 + 6 + 4
+        remaining = max(term_width - fixed, 30)
+        proj_w = max(12, min(20, remaining // 5))
+        msg_w = max(10, remaining - proj_w - 1)
+
+        print("\n📜 Recent Claude Code Sessions (from ~/.claude/history.jsonl):\n")
+        print(f"{'#':<4} {'SESSION ID':<40} {'TIME':<18} {'MSGS':<6} {'PROJECT':<{proj_w}} {'FIRST MESSAGE'}")
+        print("─" * term_width)
+
+        for i, (session_id, data) in enumerate(recent_sessions, 1):
+            named_as = self._get_name_for_session_id(session_id)
+            marker = "✓" if named_as else " "
+
+            timestamp = datetime.fromtimestamp(data["timestamp"] / 1000).strftime("%Y-%m-%d %H:%M")
+            project = data["project"].split("/")[-1][:proj_w - 2] if data["project"] else "N/A"
+            first_msg = data["first_msg"][:msg_w - 3] + "..." if len(data["first_msg"]) > msg_w - 3 else data["first_msg"][:msg_w]
+            msg_count = data["count"]
+
+            name_info = f" [{named_as}]" if named_as else ""
+            print(f"{marker}{i:<3} {session_id:<40} {timestamp:<18} {msg_count:<6} {project:<{proj_w}} {first_msg}{name_info}")
+
+        print()
+        if any(self._get_name_for_session_id(sid) for sid, _ in recent_sessions):
+            print("✓ = Already has a pretty name\n")
+
+    def _get_name_for_session_id(self, session_id: str) -> Optional[str]:
+        for name, data in self.sessions.items():
+            if data.get("session_id") == session_id:
+                return name
+        return None
+
+    def interactive_name_from_history(self):
+        recent_sessions = ClaudeHistoryReader.get_recent_sessions(20)
+        if not recent_sessions:
+            print("ℹ️  No Claude sessions found in history.", file=sys.stderr)
+            return
+
+        print("\n📜 Select a session to name:\n")
+
+        candidates = []
+        for session_id, data in recent_sessions:
+            if self._get_name_for_session_id(session_id):
+                continue
+            candidates.append((session_id, data))
+
+        if not candidates:
+            print("ℹ️  All recent sessions already have names.")
+            return
+
+        for i, (session_id, data) in enumerate(candidates, 1):
+            timestamp = datetime.fromtimestamp(data["timestamp"] / 1000).strftime("%Y-%m-%d %H:%M")
+            project = data["project"].split("/")[-1] if data["project"] else "N/A"
+            first_msg = data["first_msg"][:60] + "..." if len(data["first_msg"]) > 60 else data["first_msg"]
+
+            print(f"  {i}. [{timestamp}] {project}")
+            print(f"     {session_id}")
+            print(f"     {first_msg}\n")
+
+        print("  0. Cancel\n")
+
+        try:
+            idx = int(input("Select session number: ").strip())
+            if idx == 0:
+                print("Cancelled.")
+                return
+            if not (1 <= idx <= len(candidates)):
+                print("❌ Invalid selection", file=sys.stderr)
+                return
+
+            session_id, _ = candidates[idx - 1]
+
+            name = input("\nEnter pretty name for this session: ").strip()
+            if not name:
+                print("❌ Name cannot be empty", file=sys.stderr)
+                return
+
+            description = input("Enter description (optional): ").strip()
+            self.add_session(name, session_id, description)
+
+        except (ValueError, KeyboardInterrupt):
+            print("\n❌ Cancelled", file=sys.stderr)
+
+    def interactive_select(self) -> Optional[tuple]:
+        """Interactive session selection using fzf or numbered menu"""
+        if not self.sessions:
+            print("ℹ️  No saved sessions yet.", file=sys.stderr)
+            return None
+
+        sorted_sessions = sorted(
+            self.sessions.items(),
+            key=lambda x: x[1].get("last_accessed", x[1].get("created", "")),
+            reverse=True,
+        )
+
+        if self._check_command("fzf"):
+            return self._fzf_select(sorted_sessions)
+        return self._menu_select(sorted_sessions)
+
+    def _check_command(self, cmd: str) -> bool:
+        try:
+            subprocess.run([cmd, "--version"], capture_output=True, check=True)
+            return True
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            return False
+
+    def _fzf_select(self, sessions: List) -> Optional[tuple]:
+        lines = []
+        for name, data in sessions:
+            session_id = data["session_id"]
+            desc = data.get("description", "")
+            last_accessed = data.get("last_accessed", data.get("created", ""))
+
+            try:
+                dt = datetime.fromisoformat(last_accessed)
+                time_str = dt.strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                time_str = "Unknown"
+
+            lines.append(f"{name:<30} {session_id:<40} {time_str:<20} {desc}")
+
+        try:
+            result = subprocess.run(
+                ["fzf", "--prompt=Select session: ", "--height=40%", "--reverse", "--border"],
+                input="\n".join(lines),
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                selected = result.stdout.strip()
+                name = selected.split()[0]
+                session_id = self.get_session_id(name)
+                return (name, session_id)
+        except Exception as e:
+            print(f"❌ fzf error: {e}", file=sys.stderr)
+
+        return None
+
+    def _menu_select(self, sessions: List) -> Optional[tuple]:
+        print("\n📋 Select a session:\n")
+        for i, (name, data) in enumerate(sessions, 1):
+            desc = data.get("description", "")
+            session_id = data["session_id"][:8]
+            print(f"  {i}. {name} ({session_id}...) - {desc}")
+
+        print("  0. Cancel\n")
+
+        try:
+            idx = int(input("Enter number: ").strip())
+            if idx == 0:
+                return None
+            if 1 <= idx <= len(sessions):
+                name, data = sessions[idx - 1]
+                return (name, data["session_id"])
+            print("❌ Invalid selection", file=sys.stderr)
+        except (ValueError, KeyboardInterrupt):
+            print("\n❌ Cancelled", file=sys.stderr)
+
+        return None
+
+
+# -------------------------- Interactive browser (curses) --------------------------
+
+
+class InteractiveBrowser:
+    """Interactive TUI for browsing and managing Claude sessions"""
+
+    def __init__(self, manager: SessionManager):
+        self.manager = manager
+        self.all_sessions = ClaudeHistoryReader.get_recent_sessions(50)
+        self.sessions = self.all_sessions
+        self.filter_text = ""
+        self.current_idx = 0
+        self.scroll_offset = 0
+
+    def run(self):
+        return curses.wrapper(self._main_loop)
+
+    def _main_loop(self, stdscr):
+        curses.curs_set(0)
+        stdscr.clear()
+
+        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_WHITE)  # Selected
+        curses.init_pair(2, curses.COLOR_GREEN, curses.COLOR_BLACK)  # Named
+        curses.init_pair(3, curses.COLOR_CYAN, curses.COLOR_BLACK)   # Header
+        curses.init_pair(4, curses.COLOR_YELLOW, curses.COLOR_BLACK) # Help
+
+        action_message = None
+
+        while True:
+            stdscr.clear()
+            height, width = stdscr.getmaxyx()
+
+            self._draw_header(stdscr, width)
+            self._draw_sessions(stdscr, height, width)
+            self._draw_help(stdscr, height, width)
+
+            if action_message:
+                self._draw_message(stdscr, height, width, action_message)
+                action_message = None
+
+            stdscr.refresh()
+
+            try:
+                key = stdscr.getch()
+            except KeyboardInterrupt:
+                return None
+
+            if key in (curses.KEY_UP, ord("k")):
+                self.current_idx = max(0, self.current_idx - 1)
+                self._adjust_scroll(height)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                self.current_idx = min(len(self.sessions) - 1, self.current_idx + 1)
+                self._adjust_scroll(height)
+            elif key == curses.KEY_PPAGE:
+                self.current_idx = max(0, self.current_idx - 10)
+                self._adjust_scroll(height)
+            elif key == curses.KEY_NPAGE:
+                self.current_idx = min(len(self.sessions) - 1, self.current_idx + 10)
+                self._adjust_scroll(height)
+            elif key == ord("g"):
+                self.current_idx = 0
+                self.scroll_offset = 0
+            elif key == ord("G"):
+                self.current_idx = len(self.sessions) - 1
+                self._adjust_scroll(height)
+
+            elif key in (ord("r"), ord("\n"), 10):
+                return self._action_resume()
+            elif key in (ord("s"), ord("/")):
+                action_message = self._action_search(stdscr)
+            elif key == ord("n"):
+                action_message = self._action_name(stdscr)
+            elif key == ord("d"):
+                action_message = self._action_delete_name(stdscr)
+            elif key == ord("c"):
+                action_message = self._action_copy_id()
+            elif key in (ord("q"),):
+                return None
+            elif key == 27:
+                # ESC: clear filter if active, otherwise quit
+                if self.filter_text:
+                    self.filter_text = ""
+                    self._apply_filter()
+                    action_message = "Filter cleared"
+                else:
+                    return None
+            elif key == ord("?"):
+                self._show_help_screen(stdscr)
+
+    def _col_widths(self, width):
+        """Compute dynamic column widths for name and message based on terminal width."""
+        # Fixed: marker(2) + timestamp(11) + 5 separators(15) + project(12) + sid(16) + msgs(6) = 62
+        fixed = 62
+        remaining = max(width - 2 - fixed, 25)
+        name_w = max(15, remaining * 3 // 4)
+        msg_w = max(5, remaining - name_w)
+        return name_w, msg_w
+
+    def _apply_filter(self):
+        """Filter sessions based on self.filter_text, matching across all visible fields."""
+        if not self.filter_text:
+            self.sessions = self.all_sessions
+        else:
+            query = self.filter_text.lower()
+            filtered = []
+            for session_id, data in self.all_sessions:
+                named_as = self.manager._get_name_for_session_id(session_id) or ""
+                project = data["project"].split("/")[-1] if data["project"] else ""
+                first_msg = data.get("first_msg", "")
+                searchable = f"{named_as} {project} {first_msg} {session_id}".lower()
+                if query in searchable:
+                    filtered.append((session_id, data))
+            self.sessions = filtered
+        self.current_idx = 0
+        self.scroll_offset = 0
+
+    def _action_search(self, stdscr):
+        """Enter search/filter mode with live filtering."""
+        height, width = stdscr.getmaxyx()
+        prompt = "Search: "
+        input_y = height - 2
+        input_x = 2
+        max_input = min(60, width - len(prompt) - 4)
+
+        text = list(self.filter_text)
+        cursor_pos = len(text)
+
+        curses.curs_set(1)
+        try:
+            while True:
+                # Apply filter live as user types
+                self.filter_text = "".join(text).strip()
+                self._apply_filter()
+
+                # Redraw everything
+                stdscr.clear()
+                self._draw_header(stdscr, width)
+                self._draw_sessions(stdscr, height, width)
+                self._draw_help(stdscr, height, width)
+
+                # Draw search input bar
+                stdscr.attron(curses.A_BOLD)
+                stdscr.addstr(input_y, input_x, prompt)
+                stdscr.attroff(curses.A_BOLD)
+                display_text = "".join(text).ljust(max_input)
+                stdscr.addstr(input_y, input_x + len(prompt), display_text[:max_input])
+                count_str = f"  ({len(self.sessions)}/{len(self.all_sessions)})"
+                count_x = input_x + len(prompt) + max_input + 1
+                if count_x + len(count_str) < width:
+                    stdscr.attron(curses.color_pair(4))
+                    stdscr.addstr(input_y, count_x, count_str)
+                    stdscr.attroff(curses.color_pair(4))
+                stdscr.move(input_y, input_x + len(prompt) + cursor_pos)
+                stdscr.refresh()
+
+                key = stdscr.getch()
+
+                if key in (ord("\n"), 10):
+                    # Confirm filter and return to normal browsing
+                    break
+                if key == 27:
+                    # ESC: cancel search, restore all sessions
+                    self.filter_text = ""
+                    self._apply_filter()
+                    break
+                if key in (curses.KEY_BACKSPACE, 127, 8):
+                    if cursor_pos > 0:
+                        text.pop(cursor_pos - 1)
+                        cursor_pos -= 1
+                elif key == curses.KEY_DC:
+                    if cursor_pos < len(text):
+                        text.pop(cursor_pos)
+                elif key == curses.KEY_LEFT:
+                    cursor_pos = max(0, cursor_pos - 1)
+                elif key == curses.KEY_RIGHT:
+                    cursor_pos = min(len(text), cursor_pos + 1)
+                elif key == curses.KEY_HOME:
+                    cursor_pos = 0
+                elif key == curses.KEY_END:
+                    cursor_pos = len(text)
+                elif 32 <= key <= 126:
+                    if len(text) < max_input:
+                        text.insert(cursor_pos, chr(key))
+                        cursor_pos += 1
+        finally:
+            curses.curs_set(0)
+
+        if self.filter_text:
+            return f"Filter: '{self.filter_text}' ({len(self.sessions)} matches)"
+        return None
+
+    def _adjust_scroll(self, height):
+        visible_lines = height - 8
+        if self.current_idx < self.scroll_offset:
+            self.scroll_offset = self.current_idx
+        elif self.current_idx >= self.scroll_offset + visible_lines:
+            self.scroll_offset = self.current_idx - visible_lines + 1
+
+    def _draw_header(self, stdscr, width):
+        title = "Claude Session Manager - Interactive Browser"
+        stdscr.attron(curses.color_pair(3) | curses.A_BOLD)
+        stdscr.addstr(0, max(0, (width - len(title)) // 2), title)
+        stdscr.attroff(curses.color_pair(3) | curses.A_BOLD)
+
+        if self.filter_text:
+            subtitle = f"Filter: \"{self.filter_text}\" — {len(self.sessions)}/{len(self.all_sessions)} sessions"
+        else:
+            subtitle = f"Showing {len(self.sessions)} sessions from Claude history"
+        stdscr.addstr(1, max(0, (width - len(subtitle)) // 2), subtitle[:width - 2])
+
+        name_w, msg_w = self._col_widths(width)
+        header_line = f"  {'TIME':<11} │ {'PROJECT':<12} │ {'NAME':<{name_w}} │ {'SESSION ID':<16} │ {'MSGS':<5} │ {'MESSAGE':<{msg_w}}"
+        stdscr.attron(curses.color_pair(3))
+        stdscr.addstr(2, 1, header_line[:width - 2])
+        stdscr.attroff(curses.color_pair(3))
+
+    def _draw_sessions(self, stdscr, height, width):
+        visible_lines = height - 8
+        start_y = 3
+        name_w, msg_w = self._col_widths(width)
+
+        for i in range(visible_lines):
+            idx = self.scroll_offset + i
+            if idx >= len(self.sessions):
+                break
+
+            session_id, data = self.sessions[idx]
+            is_selected = idx == self.current_idx
+
+            named_as = self.manager._get_name_for_session_id(session_id) or ""
+            session_time = datetime.fromtimestamp(data["timestamp"] / 1000)
+            timestamp = session_time.strftime("%m/%d %H:%M")
+            project = data["project"].split("/")[-1][:12] if data["project"] else "N/A"
+            first_msg = (data["first_msg"] or "")[:msg_w]
+            msg_count = data["count"]
+
+            marker = "✓" if named_as else " "
+            name_display = named_as[:name_w] if named_as else "-"
+            session_id_short = session_id[:16]
+
+            line = f"{marker} {timestamp} │ {project:12} │ {name_display:{name_w}} │ {session_id_short:16} │ {msg_count:3}msg │ {first_msg}"
+            if len(line) > width - 2:
+                line = line[: width - 5] + "..."
+
+            y = start_y + i
+            if is_selected:
+                stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
+                stdscr.addstr(y, 1, line.ljust(width - 2))
+                stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
+            elif named_as:
+                stdscr.attron(curses.color_pair(2))
+                stdscr.addstr(y, 1, line)
+                stdscr.attroff(curses.color_pair(2))
+            else:
+                stdscr.addstr(y, 1, line)
+
+    def _draw_help(self, stdscr, height, width):
+        help_y = height - 4
+        stdscr.attron(curses.color_pair(4))
+        help_text = "↑↓/jk: Navigate │ s/: Search │ r/Enter: Resume │ n: Name │ d: Delete │ c: Copy ID │ ESC: Clear filter │ q: Quit │ ?: Help"
+        if len(help_text) > width - 2:
+            help_text = "↑↓:Nav │ s:Search │ r:Resume │ n:Name │ d:Del │ c:Copy │ ESC:Clear │ q:Quit"
+        stdscr.addstr(help_y, max(0, (width - len(help_text)) // 2), help_text)
+        stdscr.attroff(curses.color_pair(4))
+
+        legend = "✓=Named session (green) │ TIME=Last activity"
+        if len(legend) < width - 2:
+            stdscr.attron(curses.color_pair(4) | curses.A_DIM)
+            stdscr.addstr(help_y + 1, max(0, (width - len(legend)) // 2), legend)
+            stdscr.attroff(curses.color_pair(4) | curses.A_DIM)
+
+    def _draw_message(self, stdscr, height, width, message):
+        msg_y = height - 2
+        stdscr.attron(curses.A_BOLD)
+        msg = message[: width - 2]
+        stdscr.addstr(msg_y, max(0, (width - len(msg)) // 2), msg)
+        stdscr.attroff(curses.A_BOLD)
+
+    def _action_resume(self):
+        if not self.sessions:
+            return None
+        session_id, _ = self.sessions[self.current_idx]
+        return ("resume", session_id)
+
+    def _get_input(self, stdscr, y, x, prompt, default=""):
+        stdscr.addstr(y, x, prompt)
+        input_x = x + len(prompt)
+        max_width = 50
+
+        text = list(default) if default else []
+        cursor_pos = len(text)
+
+        curses.curs_set(1)
+        try:
+            while True:
+                display_text = "".join(text).ljust(max_width)
+                stdscr.addstr(y, input_x, display_text[:max_width])
+                stdscr.move(y, input_x + cursor_pos)
+                stdscr.refresh()
+
+                key = stdscr.getch()
+
+                if key in (ord("\n"), 10):
+                    break
+                if key == 27:
+                    return ""
+                if key in (curses.KEY_BACKSPACE, 127, 8):
+                    if cursor_pos > 0:
+                        text.pop(cursor_pos - 1)
+                        cursor_pos -= 1
+                elif key == curses.KEY_DC:
+                    if cursor_pos < len(text):
+                        text.pop(cursor_pos)
+                elif key == curses.KEY_LEFT:
+                    cursor_pos = max(0, cursor_pos - 1)
+                elif key == curses.KEY_RIGHT:
+                    cursor_pos = min(len(text), cursor_pos + 1)
+                elif key == curses.KEY_HOME:
+                    cursor_pos = 0
+                elif key == curses.KEY_END:
+                    cursor_pos = len(text)
+                elif 32 <= key <= 126:
+                    if len(text) < max_width:
+                        text.insert(cursor_pos, chr(key))
+                        cursor_pos += 1
+
+            return "".join(text).strip()
+        finally:
+            curses.curs_set(0)
+
+    def _action_name(self, stdscr):
+        if not self.sessions:
+            return "No sessions available"
+
+        session_id, data = self.sessions[self.current_idx]
+        existing_name = self.manager._get_name_for_session_id(session_id)
+
+        height, width = stdscr.getmaxyx()
+        prompt_y = height // 2
+        for i in range(6):
+            stdscr.addstr(prompt_y + i, 0, " " * width)
+
+        project = data["project"].split("/")[-1] if data["project"] else "N/A"
+        first_msg = (data["first_msg"] or "")[:60]
+
+        stdscr.addstr(prompt_y, 2, f"Project: {project}")
+        stdscr.addstr(prompt_y + 1, 2, f"Message: {first_msg}")
+        if existing_name:
+            stdscr.addstr(prompt_y + 2, 2, f"Current name: {existing_name}")
+        stdscr.refresh()
+
+        if existing_name:
+            name_input = self._get_input(stdscr, prompt_y + 3, 2, "New name (Enter to keep): ", existing_name)
+        else:
+            name_input = self._get_input(stdscr, prompt_y + 3, 2, "Enter name: ", "")
+
+        if not name_input and existing_name:
+            return "Name unchanged"
+        if not name_input:
+            return "Name cannot be empty"
+
+        if not existing_name:
+            desc_input = self._get_input(stdscr, prompt_y + 4, 2, "Description (optional): ", "")
+        else:
+            desc_input = self.manager.sessions[existing_name].get("description", "")
+
+        if existing_name and existing_name != name_input:
+            self.manager.rename_session(existing_name, name_input)
+            return f"✓ Renamed to '{name_input}'"
+
+        self.manager.add_session(name_input, session_id, desc_input)
+        return f"✓ Named as '{name_input}'"
+
+    def _action_delete_name(self, stdscr):
+        if not self.sessions:
+            return "No sessions available"
+
+        session_id, _ = self.sessions[self.current_idx]
+        existing_name = self.manager._get_name_for_session_id(session_id)
+        if not existing_name:
+            return "This session has no name"
+
+        height, width = stdscr.getmaxyx()
+        prompt_y = height // 2
+        stdscr.addstr(prompt_y, 2, f"Delete name '{existing_name}'? (y/N): ")
+        stdscr.refresh()
+
+        confirm = stdscr.getch()
+        if confirm in (ord("y"), ord("Y")):
+            self.manager.remove_session(existing_name)
+            return f"✓ Deleted name '{existing_name}'"
+        return "Cancelled"
+
+    def _action_copy_id(self):
+        if not self.sessions:
+            return "No sessions available"
+
+        session_id, _ = self.sessions[self.current_idx]
+        try:
+            if platform.system() == "Darwin":
+                subprocess.run(["pbcopy"], input=session_id.encode(), check=True)
+            else:
+                try:
+                    subprocess.run(
+                        ["xclip", "-selection", "clipboard"],
+                        input=session_id.encode(), check=True,
+                    )
+                except FileNotFoundError:
+                    subprocess.run(
+                        ["xsel", "--clipboard", "--input"],
+                        input=session_id.encode(), check=True,
+                    )
+            return "✓ Copied ID to clipboard"
+        except Exception:
+            return f"ID: {session_id[:16]}... (clipboard not available)"
+
+    def _show_help_screen(self, stdscr):
+        stdscr.clear()
+        height, width = stdscr.getmaxyx()
+
+        help_text = [
+            "Claude Session Manager - Help",
+            "",
+            "Navigation:",
+            "  ↑/k, ↓/j     Move up/down",
+            "  Page Up/Down  Scroll by page",
+            "  g             Go to top",
+            "  G             Go to bottom",
+            "",
+            "Actions:",
+            "  r / Enter     Resume selected session",
+            "  s / /         Search/filter sessions (live)",
+            "  n             Name or rename session",
+            "  d             Delete session name",
+            "  c             Copy session ID to clipboard",
+            "",
+            "Other:",
+            "  ?             Show this help",
+            "  ESC           Clear filter (or quit if none)",
+            "  q             Quit",
+            "",
+            "Indicators:",
+            "  ✓             Session has a name",
+            "  Highlighted   Currently selected",
+            "  Green text    Named session",
+            "",
+            "Press any key to continue...",
+        ]
+
+        start_y = max(0, (height - len(help_text)) // 2)
+        for i, line in enumerate(help_text):
+            if start_y + i >= height - 1:
+                break
+            x = max(0, (width - len(line)) // 2)
+            stdscr.addstr(start_y + i, x, line)
+
+        stdscr.refresh()
+        stdscr.getch()
+
+
+# -------------------------- main --------------------------
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Claude Session Manager - Enhanced session management for Claude Code",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Interactive browser (DEFAULT - just run with no args!)
+  claude_session
+  claude_session browse
+
+  # Show Claude's session history
+  claude_session history
+
+  # Name sessions interactively (simple)
+  claude_session name
+
+  # Add a new session manually
+  claude_session add pr-1234 6ea179ac-511c-4ef5-87da-4fb3e2727d42 "PR 1234 for user settings"
+
+  # List all named sessions
+  claude_session list
+
+  # Resume specific session by name
+  claude_session resume pr-1234
+
+  # Remove a session
+  claude_session remove pr-1234
+
+  # Rename a session
+  claude_session rename old-name new-name
+""",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", help="Command to execute")
+
+    add_parser = subparsers.add_parser("add", help="Add a new session")
+    add_parser.add_argument("name", help="Pretty name for the session")
+    add_parser.add_argument("session_id", help="Claude session ID (UUID)")
+    add_parser.add_argument("description", nargs="?", default="", help="Optional description")
+
+    list_parser = subparsers.add_parser("list", aliases=["ls"], help="List all sessions")
+    list_parser.add_argument("--format", choices=["table", "simple", "json"], default="table", help="Output format")
+
+    resume_parser = subparsers.add_parser("resume", aliases=["r"], help="Resume a session")
+    resume_parser.add_argument("name", nargs="?", help="Session name (if not provided, shows interactive picker)")
+    resume_parser.add_argument("--get-id", action="store_true", help="Just print the session ID without resuming")
+
+    remove_parser = subparsers.add_parser("remove", aliases=["rm"], help="Remove a session")
+    remove_parser.add_argument("name", help="Session name to remove")
+
+    rename_parser = subparsers.add_parser("rename", aliases=["mv"], help="Rename a session")
+    rename_parser.add_argument("old_name", help="Current session name")
+    rename_parser.add_argument("new_name", help="New session name")
+
+    history_parser = subparsers.add_parser("history", aliases=["h"], help="Show Claude's session history")
+    history_parser.add_argument("--limit", type=int, default=20, help="Number of sessions to show (default: 20)")
+
+    subparsers.add_parser("name", aliases=["n"], help="Interactively name a session from Claude's history")
+
+    subparsers.add_parser("browse", aliases=["b", "i"], help="Interactive browser with keyboard shortcuts")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        args.command = "browse"
+
+    manager = SessionManager()
+
+    if args.command == "add":
+        manager.add_session(args.name, args.session_id, args.description)
+        return
+
+    if args.command in ["list", "ls"]:
+        manager.list_sessions(args.format)
+        return
+
+    if args.command in ["history", "h"]:
+        manager.list_claude_history(args.limit)
+        return
+
+    if args.command in ["name", "n"]:
+        manager.interactive_name_from_history()
+        return
+
+    if args.command in ["remove", "rm"]:
+        manager.remove_session(args.name)
+        return
+
+    if args.command in ["rename", "mv"]:
+        manager.rename_session(args.old_name, args.new_name)
+        return
+
+    if args.command in ["resume", "r"]:
+        if args.name:
+            session_id = manager.get_session_id(args.name)
+            if not session_id:
+                print(f"❌ Session '{args.name}' not found", file=sys.stderr)
+                sys.exit(1)
+
+            if getattr(args, "get_id", False):
+                print(session_id)
+                return
+
+            sessions = ClaudeHistoryReader.read_history()
+            project_dir = sessions.get(session_id, {}).get("project", "")
+
+            print(f"🔁 Resuming session: '{args.name}'")
+            if project_dir and os.path.isdir(project_dir):
+                print(f"📁 Project: {project_dir}")
+                os.chdir(project_dir)
+
+            manager.update_last_accessed(args.name)
+            exec_claude_resume(session_id)
+            return
+
+        result = manager.interactive_select()
+        if not result:
+            sys.exit(1)
+
+        name, session_id = result
+
+        sessions = ClaudeHistoryReader.read_history()
+        project_dir = sessions.get(session_id, {}).get("project", "")
+
+        print(f"🔁 Resuming session: '{name}'")
+        if project_dir and os.path.isdir(project_dir):
+            print(f"📁 Project: {project_dir}")
+            os.chdir(project_dir)
+
+        manager.update_last_accessed(name)
+        exec_claude_resume(session_id)
+        return
+
+    if args.command in ["browse", "b", "i"]:
+        browser = InteractiveBrowser(manager)
+        result = browser.run()
+        if not result:
+            sys.exit(0)
+
+        if result[0] == "resume":
+            session_id = result[1]
+
+            sessions = ClaudeHistoryReader.read_history()
+            project_dir = sessions.get(session_id, {}).get("project", "")
+
+            if project_dir and os.path.isdir(project_dir):
+                print(f"🔁 Resuming session: {session_id[:8]}...")
+                print(f"📁 Project: {project_dir}")
+                os.chdir(project_dir)
+            else:
+                print(f"⚠️  Warning: Project directory not found: {project_dir}")
+                print(f"🔁 Attempting resume/continue anyway: {session_id[:8]}...")
+
+            exec_claude_resume(session_id)
+        return
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n❌ Cancelled", file=sys.stderr)
+        sys.exit(1)
+
