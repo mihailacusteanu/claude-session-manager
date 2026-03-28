@@ -4,9 +4,7 @@
 #   source ~/Documents/AI_Tools/claude_session/claude-session.zsh
 
 # Path to the session manager script (auto-detect from this file's location)
-if [[ -z "$CLAUDE_SESSION_MANAGER" ]]; then
-    CLAUDE_SESSION_MANAGER="${0:A:h}/claude-session-manager"
-fi
+CLAUDE_SESSION_MANAGER="${0:A:h}/claude-session-manager"
 
 # Main command aliases
 alias claude_session="$CLAUDE_SESSION_MANAGER"

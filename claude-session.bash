@@ -3,9 +3,7 @@
 #   source ~/Documents/AI_Tools/claude_session/claude-session.bash
 
 # Path to the session manager script (auto-detect from this file's location)
-if [[ -z "$CLAUDE_SESSION_MANAGER" ]]; then
-    CLAUDE_SESSION_MANAGER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/claude-session-manager"
-fi
+CLAUDE_SESSION_MANAGER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/claude-session-manager"
 
 # Main command aliases
 alias claude_session="$CLAUDE_SESSION_MANAGER"
